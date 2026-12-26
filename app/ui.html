@@ -1,0 +1,286 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Twiggy Genie</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; display: grid; grid-template-columns: 1fr 440px; height: 100vh; }
+    main { display: flex; flex-direction: column; padding: 16px; gap: 12px; }
+    aside { background: #1e293b; padding: 16px; border-left: 1px solid #334155; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    #chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+    .msg { padding: 10px 12px; border-radius: 8px; background: #1e293b; white-space: pre-wrap; max-width: 85%; }
+    .user { background: #ea580c; color: #fff; align-self: flex-end; }
+    .trace { font-size: 12px; color: #86efac; background: #0b1324; padding: 8px; border-radius: 6px; margin-top: 6px; white-space: pre-wrap; }
+    form { display: flex; gap: 8px; }
+    input, select, button { padding: 8px 10px; border-radius: 6px; border: 1px solid #475569; }
+    input, select { background: #0f172a; color: #fff; }
+    input { flex: 1; }
+    button { background: #f97316; color: #fff; border: none; cursor: pointer; font-weight: 600; font-size: 12px; }
+    button.secondary { background: #334155; }
+    button.danger { background: #991b1b; }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .panel { background: #0f172a; padding: 10px; border-radius: 6px; font-size: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .order-card { background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+    .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; background: #065f46; color: #ecfdf5; }
+    .badge.cancelled { background: #7f1d1d; color: #fee2e2; }
+    pre { background: #0b1324; padding: 8px; border-radius: 6px; font-size: 11px; overflow-x: auto; margin: 0; max-height: 180px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h3>Twiggy Genie · MCP Food Ordering</h3>
+    <div id="chat"></div>
+    <form id="f"><input id="q" placeholder="Find 2 spicy dishes under ₹300, or add & place order..." /><button>Send</button></form>
+  </main>
+  <aside>
+    <div class="panel">
+      <strong>Session Profile</strong>
+      <div class="row">
+        <select id="diet">
+          <option value="veg" selected>Veg</option>
+          <option value="nonveg">Non-Veg</option>
+          <option value="jain">Jain</option>
+        </select>
+        <input id="city" value="Bengaluru" style="width:110px;flex:0 0 auto;" />
+        <input id="budget" type="number" value="500" style="width:80px;flex:0 0 auto;" />
+      </div>
+      <label class="row" style="cursor:pointer;">
+        <input type="checkbox" id="peanutAllergy" checked style="flex:0 0 auto;" />
+        <span>Block Peanuts allergen</span>
+      </label>
+      <button type="button" onclick="newEvalUser()">Apply & New Session</button>
+    </div>
+
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;">
+        <strong>Live Cart & Guardrails</strong>
+        <button type="button" class="secondary" onclick="refreshSide()">Refresh</button>
+      </div>
+      <div id="guardStatus" style="font-size:11px;color:#93c5fd;">Guardrails: ready</div>
+      <pre id="cart">Loading...</pre>
+      <div class="row">
+        <button type="button" class="secondary" onclick="quickAddFirst()">Add 1st Safe Dish</button>
+        <button type="button" class="secondary" onclick="previewOrder()">Preview Order</button>
+        <button type="button" onclick="placeOrder()">Confirm & Place</button>
+      </div>
+      <div id="confBox" style="font-size:11px;color:#fcd34d;"></div>
+    </div>
+
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;">
+        <strong>Orders (<span id="orderCount">0</span>)</strong>
+        <button type="button" class="secondary" onclick="trackLatest()">Track Latest</button>
+      </div>
+      <div id="orderCards"></div>
+      <details>
+        <summary style="cursor:pointer;color:#94a3b8;">Raw Orders Array (JSON)</summary>
+        <pre id="orders">[]</pre>
+      </details>
+    </div>
+
+    <div class="panel">
+      <strong>MCP Tool Inspector</strong>
+      <div class="row">
+        <button type="button" class="secondary" onclick="listTools()">tools/list</button>
+        <button type="button" class="secondary" onclick="clearChat()">Clear Chat</button>
+      </div>
+      <pre id="inspector">Idle</pre>
+    </div>
+  </aside>
+  <script>
+    let token = "", history = [], lastConfId = "", latestOrders = [];
+
+    function profilePayload() {
+      const allergens = [];
+      if (document.getElementById("peanutAllergy").checked) allergens.push("peanuts");
+      return {
+        diet: document.getElementById("diet").value,
+        allergens,
+        city: document.getElementById("city").value.trim() || "Bengaluru",
+        budget: Number(document.getElementById("budget").value || 500)
+      };
+    }
+
+    function clearChat() {
+      document.getElementById("chat").innerHTML = "";
+      history = [];
+    }
+
+    async function newEvalUser() {
+      const r = await fetch("/api/eval/token", {
+        method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify(profilePayload())
+      });
+      const d = await r.json();
+      token = d.token || "";
+      history = [];
+      lastConfId = "";
+      document.getElementById("confBox").textContent = "";
+      refreshSide();
+    }
+
+    async function mcpCall(name, args = {}) {
+      const r = await fetch("/mcp", {
+        method: "POST",
+        headers: {"Content-Type":"application/json", "Authorization":"Bearer "+token},
+        body: JSON.stringify({jsonrpc:"2.0", id: Date.now(), method:"tools/call", params:{name, arguments: args}})
+      });
+      const d = await r.json();
+      const out = (d.result && d.result.structuredContent) || d;
+      document.getElementById("inspector").textContent = JSON.stringify(out, null, 2);
+      return out;
+    }
+
+    async function listTools() {
+      const r = await fetch("/mcp", {
+        method: "POST",
+        headers: {"Content-Type":"application/json", "Authorization":"Bearer "+token},
+        body: JSON.stringify({jsonrpc:"2.0", id: Date.now(), method:"tools/list", params:{}})
+      });
+      const d = await r.json();
+      const names = ((d.result && d.result.tools) || []).map(t => t.name);
+      document.getElementById("inspector").textContent = JSON.stringify({count: names.length, tools: names}, null, 2);
+    }
+
+    async function quickAddFirst() {
+      const p = profilePayload();
+      const rests = await mcpCall("search_restaurants", {city: p.city, open_only: true});
+      const list = (rests.restaurants || []);
+      for (const r of list.slice(0, 5)) {
+        const menu = await mcpCall("get_menu", {restaurant_id: r.id, max_price: p.budget});
+        const dishes = (menu.dishes || []);
+        if (dishes.length) {
+          const added = await mcpCall("add_to_cart", {dish_id: dishes[0].id, qty: 1});
+          document.getElementById("confBox").textContent = added.error ? added.error : `Added ${dishes[0].name} (₹${dishes[0].price})`;
+          break;
+        }
+      }
+      refreshSide();
+    }
+
+    async function previewOrder() {
+      if (!token) return;
+      const res = await mcpCall("preview_order", {});
+      if (res.confirmation_id) {
+        lastConfId = res.confirmation_id;
+        document.getElementById("confBox").textContent = `Preview OK: ${lastConfId} (₹${res.total})`;
+      } else {
+        document.getElementById("confBox").textContent = res.error || JSON.stringify(res);
+      }
+      refreshSide();
+    }
+
+    async function placeOrder() {
+      if (!token) return;
+      if (!lastConfId) await previewOrder();
+      if (!lastConfId) return;
+      const res = await mcpCall("place_order", {confirmation_id: lastConfId});
+      if (res.order_id) {
+        document.getElementById("confBox").textContent = `Placed: ${res.order_id} (${res.status})`;
+        lastConfId = "";
+      } else {
+        document.getElementById("confBox").textContent = res.error || JSON.stringify(res);
+      }
+      refreshSide();
+    }
+
+    async function cancelOrder(orderId) {
+      await mcpCall("cancel_order", {order_id: orderId});
+      refreshSide();
+    }
+
+    async function trackLatest() {
+      const target = latestOrders[0]?.id || "";
+      await mcpCall("track_order", target ? {order_id: target} : {});
+    }
+
+    function renderOrders(orders) {
+      latestOrders = orders || [];
+      document.getElementById("orderCount").textContent = String(latestOrders.length);
+      document.getElementById("orders").textContent = JSON.stringify(latestOrders, null, 2);
+      const wrap = document.getElementById("orderCards");
+      if (!latestOrders.length) {
+        wrap.innerHTML = `<div style="color:#94a3b8;">No orders yet. Add an item, Preview, then Confirm & Place.</div>`;
+        return;
+      }
+      wrap.innerHTML = latestOrders.map(o => {
+        const status = o.status || "CONFIRMED";
+        const cls = status === "CANCELLED" ? "badge cancelled" : "badge";
+        const canCancel = status !== "CANCELLED" && status !== "DELIVERED";
+        return `<div class="order-card">
+          <div class="row" style="justify-content:space-between;">
+            <strong>${o.id || o.order_id}</strong>
+            <span class="${cls}">${status}</span>
+          </div>
+          <div>Total: ₹${o.total ?? 0} · Items: ${(o.items || []).length}</div>
+          <div class="row">
+            <button type="button" class="secondary" onclick="mcpCall('track_order',{order_id:'${o.id}'})">Track</button>
+            ${canCancel ? `<button type="button" class="danger" onclick="cancelOrder('${o.id}')">Cancel</button>` : ""}
+          </div>
+        </div>`;
+      }).join("");
+    }
+
+    async function refreshSide() {
+      if (!token) return;
+      const c = await (await fetch("/api/cart", {headers:{Authorization:"Bearer "+token}})).json();
+      document.getElementById("cart").textContent = JSON.stringify(c, null, 2);
+      const flags = [];
+      flags.push(c.within_budget ? "Budget OK" : "Over Budget");
+      if (c.exceeds_2000_guardrail) flags.push("₹2000 Cap Triggered");
+      document.getElementById("guardStatus").textContent = "Guardrails: " + flags.join(" · ");
+
+      const o = await (await fetch("/api/orders", {headers:{Authorization:"Bearer "+token}})).json();
+      renderOrders(o.orders || []);
+    }
+
+    document.getElementById("f").onsubmit = async (e) => {
+      e.preventDefault();
+      const q = document.getElementById("q").value.trim();
+      if (!q) return;
+      document.getElementById("q").value = "";
+      const chat = document.getElementById("chat");
+      const uEl = document.createElement("div"); uEl.className = "msg user"; uEl.textContent = q; chat.appendChild(uEl);
+      const bEl = document.createElement("div"); bEl.className = "msg"; bEl.textContent = "Thinking..."; chat.appendChild(bEl);
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 25000);
+      let buf = "", traces = [], reply = "", gotReply = false;
+      try {
+        const res = await fetch("/api/chat/stream", {
+          method: "POST",
+          headers: {"Content-Type":"application/json", "Authorization":"Bearer "+token},
+          body: JSON.stringify({message: q, history}),
+          signal: ctrl.signal
+        });
+        if (!res.ok) throw new Error("HTTP " + res.status + ": " + await res.text());
+        const reader = res.body.getReader(); const dec = new TextDecoder();
+        while (true) {
+          const {value, done} = await reader.read(); if (done) break;
+          buf += dec.decode(value, {stream:true});
+          const parts = buf.split("\n\n"); buf = parts.pop();
+          for (const p of parts) {
+            if (!p.startsWith("data: ")) continue;
+            const evt = JSON.parse(p.slice(6));
+            if (evt.type === "tool_call") {
+              traces.push(`${evt.tool}(${JSON.stringify(evt.args)}) -> ${(evt.result && evt.result.error) || "ok"}`);
+              bEl.innerHTML = `Thinking...<div class="trace">${traces.join("\n")}</div>`;
+            }
+            if (evt.type === "reply") { reply = evt.text || "(empty reply)"; gotReply = true; }
+          }
+        }
+        if (!gotReply) reply = buf.trim() ? `Stream ended early: ${buf.slice(-300)}` : "Stream ended without a reply event.";
+      } catch (err) {
+        reply = err.name === "AbortError" ? "Timed out after 25s (set FORCE_OFFLINE_AGENT=1 for instant local fallback)." : `Request failed: ${err.message}`;
+      } finally {
+        clearTimeout(timer);
+      }
+      bEl.innerHTML = reply + (traces.length ? `<div class="trace">${traces.join("\n")}</div>` : "");
+      history.push({role:"user", parts:[{text:q}]}, {role:"model", parts:[{text:reply}]});
+      chat.scrollTop = chat.scrollHeight;
+      refreshSide();
+    };
+    newEvalUser();
+  </script>
+</body>
+</html>
